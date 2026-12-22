@@ -22,6 +22,7 @@ import uuid
 
 REGION = 'eu-frankfurt-1'
 SHAPE = 'VM.Standard.A1.Flex'
+MICRO = 'VM.Standard.E2.1.Micro'
 WEEK = 7 * 86400
 HOME = Path.home()
 BASE = HOME / '.local/state/oci-a1-guard'
@@ -185,20 +186,32 @@ class Cloud:
         self.usage = client(oci.usage_api.UsageapiClient)
         self.work = client(oci.work_requests.WorkRequestClient)
 
-    def account(self, now):
+    def account(self, now, direct=False):
+        self.stage = 'ListRegionSubscriptions'
         regions = pages(self.identity.list_region_subscriptions, self.root)
         require(len(regions) == 1 and regions[0].region_name == REGION
                 and regions[0].is_home_region is True and regions[0].status == 'READY',
                 'Require Frankfurt as the only subscribed region and ready home region.')
-        plans = pages(self.osp.list_subscriptions, REGION, self.root)
-        require(len(plans) == 1 and plans[0].plan_type == 'FREE_TIER'
-                and plans[0].upgrade_state in (None, 'PROMO')
-                and plans[0].time_plan_upgrade is None and plans[0].is_intent_to_pay is not True
-                and plans[0].time_start <= now - dt.timedelta(days=31),
-                'Cannot verify a mature, unupgraded FREE_TIER subscription.')
+        if not direct:
+            self.stage = 'OSP ListSubscriptions'
+            plans = pages(self.osp.list_subscriptions, REGION, self.root)
+            require(len(plans) == 1 and plans[0].plan_type == 'FREE_TIER'
+                    and plans[0].upgrade_state in (None, 'PROMO')
+                    and plans[0].time_plan_upgrade is None and plans[0].is_intent_to_pay is not True
+                    and plans[0].time_start <= now - dt.timedelta(days=31),
+                    'Cannot verify a mature, unupgraded FREE_TIER subscription.')
+        self.stage = 'ListAvailabilityDomains'
         ads = sorted(x.name for x in pages(self.identity.list_availability_domains, self.root))
         require(len(set(ads)) == len(ads) == 3, 'Expected exactly three Frankfurt ADs.')
         return ads
+
+    def shape_billing(self, ad):
+        self.stage = 'ListShapes for the selected AD and image'
+        shapes = pages(self.compute.list_shapes, self.c['target'], availability_domain=ad,
+                       image_id=self.c['image'], shape=SHAPE)
+        require(len(shapes) == 1 and shapes[0].shape == SHAPE and
+                shapes[0].billing_type == 'LIMITED_FREE' and shapes[0].is_flexible is True,
+                'Cannot verify a single LIMITED_FREE A1 Flex offering for this image and AD.')
 
     def history(self, now):
         from oci.usage_api.models import RequestSummarizedUsagesDetails
@@ -216,7 +229,8 @@ class Cloud:
                     'Possible Ampere usage already reported this month.')
         require(31 * 24 * 2 <= 1500 and 31 * 24 * 12 <= 9000, 'Monthly budget exceeded.')
 
-    def inventory(self):
+    def inventory(self, now, direct=False):
+        self.stage = 'ListCompartments'
         children = pages(self.identity.list_compartments, self.root,
                          access_level='ANY', compartment_id_in_subtree=True)
         ids = [self.root]
@@ -226,13 +240,19 @@ class Cloud:
                 ids.append(x.id)
         require(self.c['target'] in ids, 'Target compartment missing.')
         disk = 0
+        boots = 0
+        micros = {}
         for cid in ids:
-            for list_disks in (self.storage.list_boot_volumes, self.storage.list_volumes):
+            for boot, list_disks in ((True, self.storage.list_boot_volumes),
+                                     (False, self.storage.list_volumes)):
+                self.stage = 'ListBootVolumes' if boot else 'ListVolumes'
                 for volume in pages(list_disks, compartment_id=cid):
                     if volume.lifecycle_state != "TERMINATED":
                         require(volume.lifecycle_state == "AVAILABLE" and amount(volume.size_in_gbs) > 0,
                                 "Changing or unknown storage inventory.")
                         disk += volume.size_in_gbs
+                        boots += int(boot)
+            self.stage = 'ListInstances'
             for vm in pages(self.compute.list_instances, cid):
                 require(vm.display_name != self.c['name']
                         and (vm.freeform_tags or {}).get('a1-guard') != self.c['name'],
@@ -240,8 +260,20 @@ class Cloud:
                 require(vm.shape and vm.lifecycle_state and not re.search(r'\.A1(?:\.|$)', vm.shape),
                         'Existing or recently terminated A1 instance, or unknown VM.')
 
+                if direct and vm.lifecycle_state != 'TERMINATED':
+                    require(vm.shape == MICRO and vm.lifecycle_state in ('RUNNING', 'STOPPED'),
+                            'Expected only stable AMD Micro VMs in resource verification mode.')
+                    vm_id = ocid(vm.id, 'instance')
+                    require(vm_id not in micros and vm.time_created <= now,
+                            'Duplicate or invalid AMD instance data.')
+                    micros[vm_id] = vm.time_created
+        if direct:
+            require(len(micros) == 2 and boots >= 2,
+                    'Expected exactly two existing AMD Micros and at least two boot volumes.')
+            require(min(micros.values()) <= now - dt.timedelta(days=31),
+                    'Cannot verify account age from the existing AMD instances.')
         require(0 < disk <= 150, "Cannot verify spare boot storage alongside existing VPS.")
-        return disk
+        return disk, sorted(micros)
 
     def pending(self):
         rows = pages(self.work.list_work_requests, self.c['target'])
@@ -252,6 +284,7 @@ class Cloud:
         for service, key, need in [('compute', 'standard-a1-core-count', 2),
                                    ('compute', 'standard-a1-memory-count', 12),
                                    ('block-storage', 'total-storage-gb', 50)]:
+            self.stage = 'ListLimitValues ' + key
             limits = pages(self.limits.list_limit_values, self.root, service, name=key)
             scopes = {x.scope_type for x in limits}
             require(scopes in ({'REGION'}, {'AD'}) and all(x.name == key for x in limits),
@@ -266,6 +299,7 @@ class Cloud:
                 kw = {'availability_domain': ad} if ad else {}
                 def availability(cid):
                     return self.limits.get_resource_availability(service, key, cid, **kw).data
+                self.stage = 'GetResourceAvailability ' + key
                 root = availability(self.root)
                 current = amount(root.used)
                 if root.fractional_usage is not None:
@@ -287,12 +321,15 @@ class Cloud:
 
     def network_check(self):
         n = self.network
+        self.stage = 'GetSubnet'
         subnet = n.get_subnet(self.c['subnet']).data
         require(subnet.id == self.c['subnet'] and subnet.availability_domain is None
                 and subnet.lifecycle_state == 'AVAILABLE' and subnet.cidr_block
                 and subnet.prohibit_public_ip_on_vnic is False
                 and subnet.prohibit_internet_ingress is not True, 'Need a regional public IPv4 subnet.')
+        self.stage = 'GetVcn'
         vcn = n.get_vcn(subnet.vcn_id).data
+        self.stage = 'GetRouteTable'
         route = n.get_route_table(subnet.route_table_id).data
         require(vcn.lifecycle_state == route.lifecycle_state == 'AVAILABLE'
                 and route.vcn_id == vcn.id == subnet.vcn_id, 'VCN or route table unavailable.')
@@ -300,41 +337,46 @@ class Cloud:
                     if r.destination_type == 'CIDR_BLOCK' and r.destination == '0.0.0.0/0'
                     and r.network_entity_id.startswith('ocid1.internetgateway.')]
         require(len(gateways) == 1, 'Need one default IPv4 route through an internet gateway.')
+        self.stage = 'GetInternetGateway'
         gw = n.get_internet_gateway(gateways[0]).data
         require(gw.vcn_id == vcn.id and gw.is_enabled is True
                 and gw.lifecycle_state == 'AVAILABLE', 'Internet gateway unavailable.')
         return vcn.id
 
     def image(self):
+        self.stage = 'GetImage'
         img = self.compute.get_image(self.c['image']).data
         require(img.id == self.c['image'] and img.compartment_id is None
                 and img.lifecycle_state == 'AVAILABLE' and img.listing_type in (None, 'NONE')
                 and re.fullmatch(r'Canonical-Ubuntu-24\.04-Minimal-aarch64-\d{4}\.\d{2}\.\d{2}-\d+',
                                  img.display_name)
                 and 0 < amount(img.size_in_mbs) <= 50 * 1024, 'Image or default boot size unverified.')
+        self.stage = 'GetImageShapeCompatibilityEntry'
         compat = self.compute.get_image_shape_compatibility_entry(img.id, SHAPE).data
         require(compat.shape == SHAPE and compat.image_id == img.id, 'Image incompatible.')
         return img.display_name
 
-    def preflight(self, index):
+    def preflight(self, index, direct=False):
         now = dt.datetime.now(UTC)
-        self.stage = 'home region, plan and ADs'
-        ads = self.account(now)
+        ads = self.account(now, direct)
         ad = ads[index % 3]
         self.stage = 'platform image'
         image = self.image()
+        if direct:
+            self.shape_billing(ad)
         self.stage = 'network'
         vcn = self.network_check()
-        self.stage = 'usage report'
+        self.stage = 'RequestSummarizedUsages'
         self.history(now)
         self.stage = 'inventory'
-        disk = self.inventory()
-        self.stage = 'work requests'
+        disk, micros = self.inventory(now, direct)
+        self.stage = 'ListWorkRequests'
         require(not self.pending(), 'Pending compartment work. Inspect OCI.')
         self.stage = 'limits and quotas'
         used = self.budget(ads, ad)
         require(used == disk, "Storage totals disagree. Check volume visibility or delayed usage.")
-        return dict(ad=ad, ads=ads, image=image, vcn=vcn, used=used)
+        require(now.date() == dt.datetime.now(UTC).date(), 'UTC date changed during preflight.')
+        return dict(ad=ad, ads=ads, image=image, vcn=vcn, used=used, micros=micros)
 
     def request(self, ad):
         from oci.core import models as m
@@ -503,8 +545,16 @@ def tick(s):
     # Loss of power mid-preflight is safe. A fresh approval is required.
     save(s, 'checking', 'Read-only preflight. If interrupted, inspect and resume.')
     try:
+        method = s.get('verification', 'osp')
+        require(method in ('osp', 'resources'), 'Unknown verification method.')
+        direct = method == 'resources'
+        if direct:
+            require(s.get('console_confirmed_at') == s['start'] and len(s.get('micros', [])) == 2,
+                    'Renew explicit Console confirmation.')
         cloud = Cloud(s['config'])
-        plan = cloud.preflight(s['attempts'])
+        plan = cloud.preflight(s['attempts'], direct)
+        if direct:
+            require(plan['micros'] == s['micros'], 'AMD inventory changed since approval.')
         require(plan['ads'] == s['ads'] and plan['vcn'] == s['vcn'], 'Network or AD set changed.')
         request = cloud.request(plan['ad'])
         require(not expired(s) and not (BASE / 'stop').exists(), 'Approval expired or stopped.')
@@ -564,17 +614,20 @@ def systemctl(*args):
     subprocess.run(['systemctl', '--user', *args], check=True)
 
 
-def approval(s, dry=False):
+def approval(s, dry=False, direct=False):
     c = s['config']
     require(not (s.get('token') or s.get('instance') or s.get('blocked')),
             'Job sealed. Use reconcile for read-only inspection.')
     require(time.time() >= s.get('cooldown', 0), 'Wait for throttle cooldown.')
+    if direct:
+        require(s['phase'] in ('paused', 'review'), 'Stop the schedule before changing verification.')
+        print('Resource checks use the Console for account status. No OSP subscription lookup.')
     if not dry:
         require(s['phase'] != 'ready', 'Already active. Stop before renewing.')
     cloud = None
     try:
         cloud = Cloud(c)
-        plan = cloud.preflight(s['attempts'])
+        plan = cloud.preflight(s['attempts'], direct)
     except Exception as e:
         if getattr(e, 'status', None) == 429:
             try:
@@ -588,6 +641,13 @@ def approval(s, dry=False):
             save(s, 'review', describe(e))
         print('Check failed during', getattr(cloud, 'stage', 'authentication'))
         raise
+    if direct:
+        print(f"Two AMD Micros verified. A1 LIMITED_FREE in {plan['ad']}.")
+        print(f"Existing disks {plan['used']} GB + 50 GB reserved = {plan['used'] + 50} GB of 200 GB.")
+        if dry:
+            print('Resource dry run passed. Account status still needs Console confirmation.')
+            print('Scheduling remains off. Review with ~/.local/bin/a1-guard approve-resources')
+            return
     print(f"""
 {c['name']} in {REGION} | {SHAPE} | 2 OCPUs | 12 GB
 {plan['image']}  {c['image']}
@@ -610,6 +670,14 @@ No changes to existing resources. A launch creates a boot disk, primary VNIC and
     print('• IAM has complete inventory visibility. Existing firewall and SSH access are appropriate.')
     print('• You accept remaining billing, security and account risks. Verify the terms at')
     print('  https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm')
+    if direct:
+        print('Manual plan verification replaces the OSP plan lookup for this window.')
+        print('Check this tenancy in the OCI Console now. Stop if paid, on trial, upgrading,')
+        print('unclear or lacking visibility. A shape label alone cannot confirm free usage.')
+        print('Confirm both Micros are yours, no A1 use this month and no competing changes.')
+        if input('Type ALWAYS FREE only if the Console confirms an unupgraded post-trial account: ') != 'ALWAYS FREE':
+            print('No approval granted.')
+            return
     if input('Type APPROVE to enable launches, or press Enter to leave stopped: ') != 'APPROVE':
         print('No new approval granted.')
         return
@@ -619,7 +687,9 @@ No changes to existing resources. A launch creates a boot disk, primary VNIC and
         print('Enabling user lingering so the timer can run after reboot and logout.')
         subprocess.run(['sudo', 'loginctl', 'enable-linger', str(os.getuid())], check=True)
     now = time.time()
-    s.update(start=now, deadline=now + WEEK, ads=plan['ads'], vcn=plan['vcn'], throttles=0,
+    s.update(verification='resources' if direct else 'osp',
+             console_confirmed_at=now if direct else None, micros=plan['micros'],
+             start=now, deadline=now + WEEK, ads=plan['ads'], vcn=plan['vcn'], throttles=0,
              next=max(s['next'], now + secrets.randbelow(121)))
     (BASE / 'stop').unlink(missing_ok=True)
     try:
@@ -637,6 +707,8 @@ def status(s):
         print('Local stop requested.')
     if s.get('cooldown', 0) > time.time():
         print('Cooldown until', dt.datetime.fromtimestamp(s['cooldown'], UTC).isoformat())
+    if s.get('verification') == 'resources':
+        print('Plan verification by operator in Console. Renew with approve-resources.')
     print('Launch calls attempted:', s['attempts'], '| Throttles:', s['throttles'])
     for k in ('next', 'deadline'):
         if s.get(k) and s['phase'] != 'done':
@@ -690,6 +762,8 @@ def main(cmd):
             tick(s)
         elif cmd == 'status':
             status(s)
+        elif cmd in ('check-resources', 'approve-resources'):
+            approval(s, dry=cmd == 'check-resources', direct=True)
         elif cmd in ('dry-run', 'resume'):
             approval(s, cmd == 'dry-run')
         elif cmd == 'stop':
@@ -703,7 +777,7 @@ def main(cmd):
                 reconcile(s, Cloud(s['config']))
             status(s)
         else:
-            raise Halt('Use setup, dry-run, status, stop, resume, reconcile or uninstall.')
+            raise Halt('Use setup, dry-run, check-resources, approve-resources, status, stop, resume, reconcile or uninstall.')
 
 
 if __name__ == '__main__':

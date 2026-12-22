@@ -344,6 +344,170 @@ class Job(unittest.TestCase):
             self.assertEqual(g.read()['phase'], 'ready')
         self.launch.assert_not_called()
 
+    def pair(self):
+        self.amds = [Obj(id=VM + str(i), lifecycle_state='RUNNING',
+                         display_name='micro', shape=g.MICRO, freeform_tags={},
+                         time_created=dt.datetime(2020, 1, 1, tzinfo=g.UTC)) for i in range(2)]
+        self.cloud.compute.list_instances.side_effect = lambda cid: reply(
+            self.amds if cid == self.cloud.root else [])
+        self.cloud.storage.list_boot_volumes.side_effect = lambda compartment_id: reply(
+            [self.disk, self.disk] if compartment_id == self.cloud.root else [])
+        self.used = 94
+        self.shape = Obj(shape=g.SHAPE, billing_type='LIMITED_FREE', is_flexible=True)
+        self.cloud.compute.list_shapes.return_value = reply([self.shape])
+        self.s.update(verification='resources', console_confirmed_at=START,
+                      micros=[v.id for v in self.amds])
+        g.save(self.s, 'ready', 'approved')
+
+    def test_no_fallback_on_osp_404(self):
+        self.cloud.osp.list_subscriptions.side_effect = error(404, 'NotAuthorizedOrNotFound')
+        self.blocked()
+        self.assertIn('OSP ListSubscriptions', self.s['reason'])
+        self.cloud.compute.list_shapes.assert_not_called()
+
+    def test_two_micros_checked_each_attempt(self):
+        self.pair()
+        self.launch.side_effect = error()
+        self.assertEqual(self.tick(), 'ready')
+        self.cloud.compute.list_shapes.assert_called_once_with(
+            'target', availability_domain=ADS[0], image_id=CFG['image'], shape=g.SHAPE)
+        self.shape.billing_type = 'PAID'
+        self.assertEqual(self.tick(1200), 'review')
+        self.assertEqual(self.cloud.compute.list_shapes.call_args.kwargs['availability_domain'], ADS[1])
+        self.launch.assert_called_once()
+        self.cloud.osp.list_subscriptions.assert_not_called()
+
+    def test_no_automatic_console_confirmation(self):
+        self.pair()
+        del self.s['console_confirmed_at']
+        g.save(self.s, 'ready', 'unconfirmed')
+        self.blocked()
+        self.factory.assert_not_called()
+
+    def test_amd_replacement(self):
+        self.pair()
+        self.amds[0].id += 'new'
+        self.blocked()
+
+    def test_missing_amd(self):
+        self.pair()
+        self.amds.pop()
+        self.blocked()
+
+    def test_additional_vm(self):
+        self.pair()
+        self.amds.append(Obj(id=VM + '3', lifecycle_state='RUNNING', display_name='extra',
+                             freeform_tags={}, shape='VM.Standard.E5.Flex'))
+        self.blocked()
+
+    def test_recent_micros(self):
+        self.pair()
+        for vm in self.amds:
+            vm.time_created = dt.datetime.now(g.UTC)
+        self.blocked()
+
+    def test_oversize_pair(self):
+        self.pair()
+        self.disk.size_in_gbs = 76
+        self.used = 152
+        self.blocked()
+
+    def test_existing_monthly_usage_in_direct_mode(self):
+        self.pair()
+        self.row.sku_name = 'Ampere A1'
+        self.blocked()
+
+    def test_unknown_billing(self):
+        self.pair()
+        self.shape.billing_type = None
+        self.blocked()
+
+    def test_shape_unauthorized(self):
+        self.pair()
+        self.cloud.compute.list_shapes.side_effect = error(404, 'NotAuthorizedOrNotFound')
+        self.blocked()
+        self.assertIn('ListShapes', self.s['reason'])
+        self.cloud.usage.request_summarized_usages.assert_not_called()
+
+    def test_empty_usage_stays_blocked(self):
+        self.pair()
+        self.cloud.usage.request_summarized_usages.return_value = reply(Obj(items=[]))
+        self.blocked()
+
+    def test_read_only_then_explicit_approval(self):
+        self.pair()
+        for k in ('verification', 'console_confirmed_at', 'micros', 'start', 'deadline'):
+            del self.s[k]
+        g.save(self.s, 'paused', 'initial setup')
+        before = g.read()
+        out = io.StringIO()
+        with patch.object(g, 'fingerprint', return_value='fp'), patch.object(g, 'systemctl') as ctl, \
+                contextlib.redirect_stdout(out), patch('subprocess.check_output', return_value='yes'):
+            with patch('builtins.input', side_effect=AssertionError):
+                g.approval(self.s, dry=True, direct=True)
+            self.assertNotIn(CFG['root'], out.getvalue())
+            self.assertIn('144 GB of 200 GB', out.getvalue())
+            self.assertEqual(before, g.read())
+            for replies in (['APPROVE'], ['ALWAYS FREE', '']):
+                with patch('builtins.input', side_effect=replies):
+                    g.approval(self.s, direct=True)
+                self.assertEqual(before, g.read())
+                ctl.assert_not_called()
+            with patch('builtins.input', side_effect=['ALWAYS FREE', 'APPROVE']):
+                g.approval(self.s, direct=True)
+            ctl.assert_called_once_with('enable', '--now', g.TIMER)
+        self.assertEqual(g.read()['verification'], 'resources')
+        self.assertEqual(g.read()['console_confirmed_at'], START)
+        self.cloud.osp.list_subscriptions.assert_not_called()
+        self.launch.assert_not_called()
+        self.assertEqual(self.tick(g.WEEK), 'paused')
+        self.launch.assert_not_called()
+
+
+class Update(unittest.TestCase):
+    def setUp(self):
+        import install
+        self.module = install
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.script = directory / 'guard.py'
+        self.original = Path('guard.py').read_bytes()
+        self.script.write_bytes(self.original)
+        (directory / 'requirements.lock').write_bytes(b'test')
+        self.state = directory / 'state.json'
+        self.state.write_text('{"phase":"paused","attempts":0}')
+        for file in directory.iterdir():
+            file.chmod(0o600)
+        for key in ('APP', 'BASE'):
+            self.stack.enter_context(patch.object(install, key, directory))
+        self.stack.enter_context(patch.object(install, 'run'))
+        self.worker = self.stack.enter_context(patch.object(install.subprocess, 'call', return_value=0))
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        bundle = self.stack.enter_context(patch('zipfile.ZipFile')).return_value.__enter__.return_value
+        bundle.read.side_effect = {'guard.py': self.original, 'requirements.lock': b'test'}.__getitem__
+
+    def test_update_dispatches_only_read_check(self):
+        before = self.state.read_bytes()
+        self.assertEqual(self.module.update_check(), 0)
+        self.assertEqual(self.worker.call_args.args[0][-1], 'check-resources')
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_never_update_active_sealed_or_used(self):
+        for state in [dict(phase='ready'), dict(phase='paused', token='example'),
+                      dict(phase='review', attempts=1), dict(phase='done')]:
+            self.state.write_text(json.dumps({'attempts': 0, **state}))
+            with self.assertRaises(SystemExit):
+                self.module.update_check()
+        self.worker.assert_not_called()
+
+    def test_refuse_modified_install(self):
+        self.script.write_bytes(b'changed')
+        with self.assertRaises(SystemExit):
+            self.module.update_check()
+        self.assertEqual(self.script.read_bytes(), b'changed')
+        self.worker.assert_not_called()
+
 
 class Transport(unittest.TestCase):
     def setUp(self):
@@ -393,6 +557,7 @@ class Transport(unittest.TestCase):
         calls = [
             (c.identity, 'list_compartments', ['root'], dict(access_level='ANY', compartment_id_in_subtree=True)),
             (c.osp, 'list_subscriptions', [g.REGION, 'root'], {}),
+            (c.compute, 'list_shapes', ['target'], dict(availability_domain='ad1', image_id='img', shape=g.SHAPE)),
             (c.compute, 'get_image_shape_compatibility_entry', ['img', g.SHAPE], {}),
             (c.storage, 'list_boot_volumes', [], dict(compartment_id='root')),
             (c.limits, 'list_limit_values', ['root', 'compute'], dict(name='standard-a1-core-count')),

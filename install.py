@@ -1,4 +1,7 @@
 """Entrypoint of the verified installer zip. Runs entirely as the login user."""
+import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -6,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 HOME = Path.home()
@@ -50,12 +54,63 @@ def run(*args, **kw):
     subprocess.run(args, check=True, **kw)
 
 
+def update_check():
+    """Update a paused installation of the original release, then run only a dry run."""
+    for folder in (APP, BASE):
+        check(folder.is_dir() and not folder.is_symlink() and folder.stat().st_uid == os.getuid()
+              and not folder.stat().st_mode & 0o077, 'Expected a private existing installation.')
+    script = APP / 'guard.py'
+    state = BASE / 'state.json'
+    for path in (script, state, APP / 'requirements.lock'):
+        check(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.getuid()
+              and not path.stat().st_mode & 0o077, 'Missing or unsafe installation file.')
+    with (BASE / 'lock').open('a') as lock, zipfile.ZipFile(sys.argv[0]) as bundle:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit('Worker busy. Check status and wait for it to finish.')
+        s = json.loads(state.read_text())
+        check(s['phase'] in ('paused', 'review') and s['attempts'] == 0
+              and not (s.get('token') or s.get('instance') or s.get('blocked'))
+              and not (BASE / 'active').exists(),
+              'Update requires a paused job with no previous submission. Keep state intact.')
+        new = bundle.read('guard.py')
+        old = script.read_bytes()
+        check(old == new or hashlib.sha256(old).hexdigest() ==
+              '229e475f27af91db344a654f7d10a2100b74077a7a82852dfc451a0d4a41d70b',
+              'Unrecognized worker version. Refusing to overwrite it.')
+        check(bundle.read('requirements.lock') == (APP / 'requirements.lock').read_bytes(),
+              'Incompatible dependency lock.')
+        run(PYTHON, '-I', '-c', "import oci,sys; sys.exit(oci.__version__ != '2.195.1')")
+        compile(new, str(script), 'exec')
+        if old != new:
+            fd, tmp = tempfile.mkstemp(dir=APP)
+            try:
+                with os.fdopen(fd, 'wb') as out:
+                    out.write(new)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(tmp, script)
+                folder_fd = os.open(APP, os.O_RDONLY)
+                try:
+                    os.fsync(folder_fd)
+                finally:
+                    os.close(folder_fd)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+    print('Worker updated. Saved setup retained. Running read-only resource checks.', flush=True)
+    return subprocess.call([PYTHON, '-I', script, 'check-resources'])
+
+
 def install():
     os.umask(0o077)
     check(os.getuid() != 0 and sys.platform == 'linux' and platform.machine() == 'x86_64',
           'Run as your regular user on the AMD64 Linux VPS.')
     check((3, 10) <= sys.version_info[:2] <= (3, 14), 'Requires CPython 3.10 through 3.14.')
     check(re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(HOME)), 'Unsupported home directory.')
+    if sys.argv[1:] == ['--update-check']:
+        return update_check()
+    check(len(sys.argv) == 1, 'Expected no arguments or --update-check.')
     check(all(shutil.which(x) for x in ('loginctl', 'systemctl', 'ssh-keygen')),
           'Install systemd and openssh-client first.')
     run('systemctl', '--user', 'show', '--property=Version', stdout=subprocess.DEVNULL)
