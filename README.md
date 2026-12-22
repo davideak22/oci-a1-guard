@@ -28,10 +28,32 @@ Use a dedicated dynamic group or user group. Scope permissions to this region an
 
 | Purpose | Required scope |
 |---|---|
-| Inventory | Discover region subscriptions, ADs and the full compartment tree. Inspect instances, volumes and boot volumes across the tenancy. |
+| Inventory | Discover region subscriptions, ADs and the full compartment tree. ListInstances needs INSTANCE_READ. ListVolumes and ListBootVolumes need VOLUME_INSPECT. The inventory spans the tenancy. |
 | Financial checks | Inspect limits, read resource-availability and usage-report in the tenancy. The default verification method also requires the [OSP subscription service](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/osp_gateway/client/oci.osp_gateway.SubscriptionServiceClient.html) to allow ListSubscriptions. The two-Micro resource workflow instead requires ListShapes and manual Console confirmation. |
 | Launch and progress | Get the platform image and shape compatibility, list work requests, read the created instance and its VNIC attachments and VNIC. Read the selected VCN, subnet, route table and internet gateway in their owning compartments. |
 | Writes | Grant only INSTANCE_CREATE, INSTANCE_IMAGE_READ, VNIC_CREATE, VNIC_ATTACH and SUBNET_ATTACH for the launch operation, scoped to the destination and network as appropriate. |
+
+### If ListShapes returns 404
+
+The worker checks the region, ADs, image and image compatibility before ListShapes. A [404](https://docs.oracle.com/en-us/iaas/Content/API/References/apierrors.htm) can indicate an inaccessible or missing resource. A successful Cloud Shell query only verifies the signed-in user's access for that query. The VPS uses its configured identity and filters by launch compartment, AD, image and shape.
+
+If you left the API profile blank, check the [dynamic group](https://docs.oracle.com/en-us/iaas/Content/Identity/dynamicgroups/To_create_a_dynamic_group.htm) for the single instance running the worker. Use that VM's instance OCID in the matching rule. In the following examples replace `Default` and `A1Worker` with the actual domain and dynamic group names. If using a dedicated API user, apply policy to its regular group instead. Check for an existing grant before adding anything.
+
+For a root-compartment launch, this example grants only ListShapes in Frankfurt. For a child destination, replace `in tenancy` with `in compartment Launch` using the actual destination name. See Oracle's [policy variables](https://docs.oracle.com/en-us/iaas/Content/Identity/policyreference/policyreference_topic-General_Variables_for_All_Requests.htm).
+
+```text
+Allow dynamic-group 'Default'/'A1Worker' to inspect instances in tenancy where all {request.operation = 'ListShapes', request.region = 'FRA'}
+```
+
+After IAM propagation, run `~/.local/bin/a1-guard check-resources` once. If ListShapes still fails, verify the identity, target compartment and filtered query before making more changes. Do not remove the billing check.
+
+The later ListInstances inventory check requires a separate permission. Listing instances exposes instance metadata across the selected scope. Only use this example on a trusted host where that visibility is appropriate.
+
+```text
+Allow dynamic-group 'Default'/'A1Worker' to read instances in tenancy where all {request.operation = 'ListInstances', request.region = 'FRA'}
+```
+
+### Launch permissions
 
 Example write-side policy fragments for a dynamic group named A1Worker, with placeholder compartment names. Apply additional supported conditions for the actual subnet and shape where possible. These fragments assume separate read permissions above.
 
