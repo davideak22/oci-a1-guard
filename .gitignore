@@ -1,0 +1,10 @@
+*
+!/.gitignore
+!/README.md
+!/guard.py
+!/install.py
+!/build.py
+!/test_guard.py
+!/requirements.lock
+!/installer.pyz
+!/SHA256SUMS
